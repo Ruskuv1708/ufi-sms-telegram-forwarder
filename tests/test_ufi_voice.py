@@ -1,6 +1,9 @@
+import contextlib
 import hashlib
 import hmac
+import io
 import socketserver
+import subprocess
 import threading
 import unittest
 from unittest import mock
@@ -114,6 +117,36 @@ class VoiceProtocolTests(unittest.TestCase):
                 with self.assertRaises(ufi_voice.VoiceError):
                     ufi_voice.validate_config({"host": host, "token": TOKEN})
         ufi_voice.validate_config({"host": "192.168.100.1", "token": TOKEN})
+
+
+
+class TabletSetupTests(unittest.TestCase):
+    def granted(self, sdk: str) -> list[str]:
+        calls: list[tuple[str, ...]] = []
+
+        def fake_run(arguments, **_options):
+            output = sdk + "\n" if "getprop" in arguments else ""
+            return subprocess.CompletedProcess(arguments, 0, output, "")
+
+        with (
+            mock.patch.object(
+                ufi_voice, "load_config", return_value={"host": "192.168.100.1", "token": TOKEN}
+            ),
+            mock.patch.object(ufi_voice, "run_adb", side_effect=lambda *args: calls.append(args)),
+            mock.patch.object(ufi_voice.subprocess, "run", side_effect=fake_run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ufi_voice.setup_tablet("TABLET-1", install=False)
+        return [call[-1] for call in calls if "grant" in call]
+
+    def test_notification_permission_is_only_granted_where_it_exists(self) -> None:
+        # POST_NOTIFICATIONS was added in API 33; "pm grant" fails before that.
+        self.assertEqual(self.granted("26"), ["android.permission.RECORD_AUDIO"])
+        self.assertEqual(self.granted("32"), ["android.permission.RECORD_AUDIO"])
+        self.assertEqual(
+            self.granted("33"),
+            ["android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"],
+        )
 
 
 if __name__ == "__main__":

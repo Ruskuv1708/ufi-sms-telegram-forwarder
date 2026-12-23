@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fixed SMS from alphanumeric senders (banks, operators, services) in the
+  Linux USB/AT tool: sender, time, and text were decoded from the wrong offset.
+- One truncated SMS PDU no longer aborts reading of the whole message list.
+- `ufi_sms.py delete` no longer changes where new messages are stored.
+- Tablet setup no longer fails on Android 8-12, which has no
+  `POST_NOTIFICATIONS` permission.
+- The desktop conversation view keeps its scroll position between polls.
+- The Telegram forwarder no longer skips messages when more than 200 arrived
+  since its last scan.
+- Removed superseded diploma render folders; `rendered-final` stays.
 - Added an auto-detecting `./setup.sh` flow, dry-run planning, desktop-only
   setup, and private pairing-file export for additional computers.
 - Reworked the desktop first run into a guided Connection screen, added native
