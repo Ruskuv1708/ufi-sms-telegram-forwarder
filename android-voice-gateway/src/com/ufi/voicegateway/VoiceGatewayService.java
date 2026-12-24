@@ -27,9 +27,6 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
-
 public final class VoiceGatewayService extends Service {
     private static final String TAG = "UfiVoiceGateway";
     private static final String BIND_ADDRESS = "192.168.100.1";
@@ -38,12 +35,12 @@ public final class VoiceGatewayService extends Service {
     private static final int UPLINK_PORT = 8767;
     private static final int MAX_CLIENTS = 12;
     private static final int AUTH_NONCE_BYTES = 32;
-    private static final String AUTH_DOMAIN = "UFI-AUTH-2";
+    private static final long LINE_BUDGET_MS = 8000L;
     private static final long DIALING_WINDOW_MS = 30000L;
     private static final String DIRECTION_INCOMING = "INCOMING";
     private static final String DIRECTION_OUTGOING = "OUTGOING";
     private static final String DIRECTION_UNKNOWN = "UNKNOWN";
-    private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final Charset UTF8 = GatewayProtocol.UTF8;
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     private static volatile boolean running;
@@ -52,6 +49,7 @@ public final class VoiceGatewayService extends Service {
     private volatile String callNumber = "";
     private volatile String callDirection = "";
     private volatile long dialRequestedAt;
+    private final Object callLock = new Object();
     private volatile Socket downlinkClient;
     private volatile Socket uplinkClient;
     private final AtomicBoolean downlinkBusy = new AtomicBoolean(false);
@@ -87,19 +85,23 @@ public final class VoiceGatewayService extends Service {
         phoneListener = new PhoneStateListener() {
             @Override
             public void onCallStateChanged(int state, String number) {
-                callState = state;
-                if (state == TelephonyManager.CALL_STATE_RINGING) {
-                    callNumber = number == null ? "" : number;
-                    callDirection = DIRECTION_INCOMING;
-                    dialRequestedAt = 0L;
-                } else if (state == TelephonyManager.CALL_STATE_OFFHOOK) {
-                    if (callDirection.length() == 0) {
-                        callDirection = DIRECTION_UNKNOWN;
+                synchronized (callLock) {
+                    callState = state;
+                    if (state == TelephonyManager.CALL_STATE_RINGING) {
+                        callNumber = number == null ? "" : number;
+                        callDirection = DIRECTION_INCOMING;
+                        dialRequestedAt = 0L;
+                    } else if (state == TelephonyManager.CALL_STATE_OFFHOOK) {
+                        if (callDirection.length() == 0) {
+                            callDirection = DIRECTION_UNKNOWN;
+                        }
+                    } else if (state == TelephonyManager.CALL_STATE_IDLE) {
+                        callNumber = "";
+                        callDirection = "";
+                        dialRequestedAt = 0L;
                     }
-                } else if (state == TelephonyManager.CALL_STATE_IDLE) {
-                    callNumber = "";
-                    callDirection = "";
-                    dialRequestedAt = 0L;
+                }
+                if (state == TelephonyManager.CALL_STATE_IDLE) {
                     closeAudioClients();
                 }
             }
@@ -232,7 +234,7 @@ public final class VoiceGatewayService extends Service {
             writeLine(output, "ERR AUTH");
             return;
         }
-        String rawCommand = readLine(input, 16384).trim();
+        String rawCommand = GatewayProtocol.readLine(input, 16384, LINE_BUDGET_MS).trim();
         if (!authentication.matches(rawCommand)) {
             writeLine(output, "ERR AUTH");
             return;
@@ -319,7 +321,7 @@ public final class VoiceGatewayService extends Service {
         }
         String number = "";
         if (rawCommand.length() > 4) {
-            number = normalizeDialNumber(rawCommand.substring(4));
+            number = GatewayProtocol.normalizeDialNumber(rawCommand.substring(4));
         }
         if (number.length() == 0) {
             writeLine(output, "ERR BAD_NUMBER");
@@ -330,36 +332,37 @@ public final class VoiceGatewayService extends Service {
             return;
         }
         try {
-            callNumber = number;
-            callDirection = DIRECTION_OUTGOING;
-            dialRequestedAt = System.currentTimeMillis();
+            synchronized (callLock) {
+                callNumber = number;
+                callDirection = DIRECTION_OUTGOING;
+                dialRequestedAt = System.currentTimeMillis();
+            }
             writeLine(output, CallController.dial(this, number) ? "OK" : "ERR DIAL_FAILED");
         } catch (Exception error) {
-            callNumber = "";
-            callDirection = "";
-            dialRequestedAt = 0L;
+            synchronized (callLock) {
+                callNumber = "";
+                callDirection = "";
+                dialRequestedAt = 0L;
+            }
             writeLine(output, "ERR DIAL_FAILED");
         }
     }
 
     private void handleDownlink(Socket socket) throws Exception {
+        InputStream input = socket.getInputStream();
+        OutputStream output = socket.getOutputStream();
+        // Authenticate first: an unpaired LAN client must not be able to hold the audio slot.
+        if (!authenticateStream(socket, input, output, DOWNLINK_PORT, "DOWNLINK")) {
+            return;
+        }
         if (!downlinkBusy.compareAndSet(false, true)) {
-            writeLine(socket.getOutputStream(), "ERR BUSY");
+            writeLine(output, "ERR BUSY");
             return;
         }
         AudioRecord recorder = null;
         PowerManager.WakeLock wakeLock = null;
         downlinkClient = socket;
         try {
-            socket.setSoTimeout(5000);
-            InputStream input = socket.getInputStream();
-            OutputStream output = socket.getOutputStream();
-            Authentication authentication = beginAuthentication(
-                    input, output, DOWNLINK_PORT);
-            if (authentication == null || !authentication.matches("DOWNLINK")) {
-                writeLine(output, "ERR AUTH");
-                return;
-            }
             if (callState != TelephonyManager.CALL_STATE_OFFHOOK) {
                 writeLine(output, "ERR NO_CALL");
                 return;
@@ -406,23 +409,20 @@ public final class VoiceGatewayService extends Service {
     }
 
     private void handleUplink(Socket socket) throws Exception {
+        InputStream input = socket.getInputStream();
+        OutputStream output = socket.getOutputStream();
+        // Authenticate first: an unpaired LAN client must not be able to hold the audio slot.
+        if (!authenticateStream(socket, input, output, UPLINK_PORT, "UPLINK")) {
+            return;
+        }
         if (!uplinkBusy.compareAndSet(false, true)) {
-            writeLine(socket.getOutputStream(), "ERR BUSY");
+            writeLine(output, "ERR BUSY");
             return;
         }
         FifoPlayer player = null;
         PowerManager.WakeLock wakeLock = null;
         uplinkClient = socket;
         try {
-            socket.setSoTimeout(5000);
-            InputStream input = socket.getInputStream();
-            OutputStream output = socket.getOutputStream();
-            Authentication authentication = beginAuthentication(
-                    input, output, UPLINK_PORT);
-            if (authentication == null || !authentication.matches("UPLINK")) {
-                writeLine(output, "ERR AUTH");
-                return;
-            }
             if (callState != TelephonyManager.CALL_STATE_OFFHOOK) {
                 writeLine(output, "ERR NO_CALL");
                 return;
@@ -452,13 +452,24 @@ public final class VoiceGatewayService extends Service {
         }
     }
 
+    private boolean authenticateStream(Socket socket, InputStream input, OutputStream output,
+            int port, String stream) throws Exception {
+        socket.setSoTimeout(5000);
+        Authentication authentication = beginAuthentication(input, output, port);
+        if (authentication == null || !authentication.matches(stream)) {
+            writeLine(output, "ERR AUTH");
+            return false;
+        }
+        return true;
+    }
+
     private Authentication beginAuthentication(InputStream input, OutputStream output, int port)
             throws Exception {
         byte[] nonceBytes = new byte[AUTH_NONCE_BYTES];
         SECURE_RANDOM.nextBytes(nonceBytes);
-        String nonce = toHex(nonceBytes);
+        String nonce = GatewayProtocol.toHex(nonceBytes);
         writeLine(output, "HELLO 2 " + nonce);
-        String line = readLine(input, 160).trim();
+        String line = GatewayProtocol.readLine(input, 160, LINE_BUDGET_MS).trim();
         if (!line.startsWith("AUTH ")) {
             return null;
         }
@@ -467,15 +478,6 @@ public final class VoiceGatewayService extends Service {
                 port,
                 nonce,
                 line.substring(5).trim().toLowerCase(Locale.US));
-    }
-
-    private static String authProof(String token, int port, String nonce, String binding)
-            throws Exception {
-        Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(token.getBytes(UTF8), "HmacSHA256"));
-        return toHex(mac.doFinal(
-                (AUTH_DOMAIN + "\n" + port + "\n" + nonce + "\n" + binding)
-                        .getBytes(UTF8)));
     }
 
     private static final class Authentication {
@@ -493,45 +495,37 @@ public final class VoiceGatewayService extends Service {
 
         boolean matches(String binding) throws Exception {
             byte[] received = supplied.getBytes(UTF8);
-            byte[] expected = authProof(token, port, nonce, binding).getBytes(UTF8);
+            byte[] expected = GatewayProtocol.authProof(token, port, nonce, binding).getBytes(UTF8);
             return MessageDigest.isEqual(received, expected);
         }
     }
 
-    private static String toHex(byte[] value) {
-        StringBuilder result = new StringBuilder(value.length * 2);
-        for (byte item : value) {
-            int unsigned = item & 0xff;
-            if (unsigned < 16) {
-                result.append('0');
-            }
-            result.append(Integer.toHexString(unsigned));
-        }
-        return result.toString();
-    }
-
     private String statusJson() {
         String state;
-        String number = callNumber;
-        String direction = callDirection;
-        if (callState == TelephonyManager.CALL_STATE_RINGING) {
-            state = "RINGING";
-            direction = DIRECTION_INCOMING;
-        } else if (callState == TelephonyManager.CALL_STATE_OFFHOOK) {
-            state = "ACTIVE";
-        } else {
-            long requestedAt = dialRequestedAt;
-            if (DIRECTION_OUTGOING.equals(direction)
-                    && requestedAt > 0L
-                    && System.currentTimeMillis() - requestedAt < DIALING_WINDOW_MS) {
-                state = "DIALING";
+        String number;
+        String direction;
+        synchronized (callLock) {
+            number = callNumber;
+            direction = callDirection;
+            if (callState == TelephonyManager.CALL_STATE_RINGING) {
+                state = "RINGING";
+                direction = DIRECTION_INCOMING;
+            } else if (callState == TelephonyManager.CALL_STATE_OFFHOOK) {
+                state = "ACTIVE";
             } else {
-                state = "IDLE";
-                number = "";
-                direction = "";
-                callNumber = "";
-                callDirection = "";
-                dialRequestedAt = 0L;
+                long requestedAt = dialRequestedAt;
+                if (DIRECTION_OUTGOING.equals(direction)
+                        && requestedAt > 0L
+                        && System.currentTimeMillis() - requestedAt < DIALING_WINDOW_MS) {
+                    state = "DIALING";
+                } else {
+                    state = "IDLE";
+                    number = "";
+                    direction = "";
+                    callNumber = "";
+                    callDirection = "";
+                    dialRequestedAt = 0L;
+                }
             }
         }
         int preferredMode = Settings.Global.getInt(
@@ -544,8 +538,8 @@ public final class VoiceGatewayService extends Service {
                 getContentResolver(), "ufi_voice_network_mode_last_applied", 0L);
         return "{\"protocolVersion\":2,\"state\":\"" + state
                 + "\",\"network\":\"" + networkName(telephony.getNetworkType())
-                + "\",\"caller\":\"" + jsonEscape(number)
-                + "\",\"direction\":\"" + jsonEscape(direction)
+                + "\",\"caller\":\"" + GatewayProtocol.jsonEscape(number)
+                + "\",\"direction\":\"" + GatewayProtocol.jsonEscape(direction)
                 + "\",\"downlinkBusy\":" + downlinkBusy.get()
                 + ",\"uplinkBusy\":" + uplinkBusy.get()
                 + ",\"activeClients\":" + activeClients.get()
@@ -555,32 +549,6 @@ public final class VoiceGatewayService extends Service {
                 + ",\"lastModeRecoveryAt\":" + lastModeRecovery
                 + ",\"lastModeAppliedAt\":" + lastModeApplied
                 + "}";
-    }
-
-    private static String normalizeDialNumber(String rawNumber) {
-        StringBuilder normalized = new StringBuilder();
-        String value = rawNumber == null ? "" : rawNumber.trim();
-        for (int index = 0; index < value.length(); index++) {
-            char character = value.charAt(index);
-            if (character >= '0' && character <= '9') {
-                normalized.append(character);
-            } else if (character == '+' && normalized.length() == 0) {
-                normalized.append(character);
-            } else if (character == ' ' || character == '-' || character == '('
-                    || character == ')' || character == '.') {
-                continue;
-            } else {
-                return "";
-            }
-        }
-        int digitCount = normalized.length();
-        if (digitCount > 0 && normalized.charAt(0) == '+') {
-            digitCount--;
-        }
-        if (digitCount < 6 || digitCount > 20) {
-            return "";
-        }
-        return normalized.toString();
     }
 
     @SuppressWarnings("deprecation")
@@ -652,40 +620,9 @@ public final class VoiceGatewayService extends Service {
                 && (address[2] & 0xff) == 100;
     }
 
-    private static String readLine(InputStream input, int maximum) throws IOException {
-        byte[] buffer = new byte[maximum];
-        int length = 0;
-        while (length < buffer.length) {
-            int value = input.read();
-            if (value < 0) {
-                break;
-            }
-            if (value == '\n') {
-                break;
-            }
-            if (value != '\r') {
-                buffer[length++] = (byte) value;
-            }
-        }
-        if (length == buffer.length) {
-            throw new IOException("line too long");
-        }
-        return new String(buffer, 0, length, UTF8);
-    }
-
     private static void writeLine(OutputStream output, String line) throws IOException {
         output.write((line + "\n").getBytes(UTF8));
         output.flush();
-    }
-
-    private static String jsonEscape(String value) {
-        if (value == null) {
-            return "";
-        }
-        return value.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\r", "")
-                .replace("\n", "");
     }
 
     private static void sleepQuietly(long millis) {
