@@ -7,7 +7,6 @@ import android.net.Uri;
 final class SmsStoreScanner {
     private static final Uri INBOX = Uri.parse("content://sms/inbox");
     private static final long OVERLAP_MS = 60L * 1000L;
-    private static final int MAX_ROWS = 200;
 
     private SmsStoreScanner() {}
 
@@ -29,10 +28,10 @@ final class SmsStoreScanner {
             throw new IllegalStateException("SMS provider returned no cursor");
         }
         int inserted = 0;
-        int visited = 0;
         try {
-            while (cursor.moveToNext() && visited < MAX_ROWS) {
-                visited++;
+            // Read every row: the scan position moves to "now" below, so rows
+            // left behind by a cap would never be forwarded.
+            while (cursor.moveToNext()) {
                 String sender = cursor.getString(1);
                 long receivedAt = cursor.getLong(2);
                 String body = cursor.getString(3);

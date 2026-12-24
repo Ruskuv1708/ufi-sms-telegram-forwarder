@@ -52,3 +52,7 @@ presentations/workbench/
 project-archive/
 release-artifacts/**
 !release-artifacts/README.md
+
+# Intermediate diploma renders; only rendered-final is kept in Git.
+artifacts/diploma/rendered/
+artifacts/diploma/rendered-qa-*/

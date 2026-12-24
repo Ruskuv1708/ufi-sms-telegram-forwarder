@@ -203,6 +203,7 @@ class UfiPhoneApp:
         self.messages: list[dict[str, Any]] = []
         self.conversations: list[dict[str, Any]] = []
         self.selected_address = ""
+        self.rendered_thread: Any = None
         self.history = CallHistory(CONFIG_PATH.parent / "desktop-call-history.json")
         self.nav_buttons: dict[str, Any] = {}
         self._configure_styles()
@@ -915,9 +916,19 @@ class UfiPhoneApp:
     def _render_thread(self) -> None:
         if not self._widget_exists("thread_text"):
             return
+        matching = [m for m in reversed(self.messages) if str(m.get("address", "")) == self.selected_address]
+        # Polling calls this every two seconds: redraw only on change, so that
+        # reading older messages is not interrupted by a jump to the end.
+        rendered = (
+            str(self.thread_text),
+            self.selected_address,
+            [(m.get("id"), m.get("date"), m.get("type"), m.get("body")) for m in matching],
+        )
+        if rendered == self.rendered_thread:
+            return
+        self.rendered_thread = rendered
         self.thread_text.configure(state="normal")
         self.thread_text.delete("1.0", "end")
-        matching = [m for m in reversed(self.messages) if str(m.get("address", "")) == self.selected_address]
         for message in matching:
             incoming = int(message.get("type", 0)) == 1
             prefix = "From" if incoming else "You"
@@ -932,6 +943,7 @@ class UfiPhoneApp:
 
     def new_message(self) -> None:
         self.selected_address = ""
+        self.rendered_thread = None
         self.recipient_value.set("")
         self.thread_text.configure(state="normal")
         self.thread_text.delete("1.0", "end")

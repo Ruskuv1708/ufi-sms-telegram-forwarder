@@ -97,6 +97,20 @@ def find_tablet_serial(explicit: str | None) -> str:
     return matches[0]
 
 
+def device_sdk(serial: str) -> int:
+    result = subprocess.run(
+        ["adb", "-s", serial, "shell", "getprop", "ro.build.version.sdk"],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        return int(result.stdout.strip())
+    except ValueError:
+        raise VoiceError("Could not read the tablet's Android version") from None
+
+
 def run_adb(serial: str, *arguments: str) -> None:
     result = subprocess.run(["adb", "-s", serial, *arguments], check=False)
     if result.returncode != 0:
@@ -246,10 +260,11 @@ def setup_tablet(serial: str, install: bool) -> None:
             raise VoiceError(f"Missing built APK: {apk}")
         run_adb(serial, "install", "-r", str(apk))
 
-    for permission in (
-        "android.permission.RECORD_AUDIO",
-        "android.permission.POST_NOTIFICATIONS",
-    ):
+    permissions = ["android.permission.RECORD_AUDIO"]
+    if device_sdk(serial) >= 33:
+        # Unknown to Android 8-12, where "pm grant" would fail and abort setup.
+        permissions.append("android.permission.POST_NOTIFICATIONS")
+    for permission in permissions:
         run_adb(serial, "shell", "pm", "grant", package, permission)
 
     # Android 14+ may gate full-screen incoming-call notifications behind an

@@ -161,8 +161,8 @@ def decode_digits(data: bytes, digit_count: int) -> str:
 
 def decode_address(data: bytes, length: int, toa: int) -> str:
     if (toa & 0x70) == 0x50:  # Alphanumeric sender.
-        text = decode_gsm7(unpack_septets(data, length))
-        return text
+        # Address-Length counts useful semi-octets (4 bits), not 7-bit characters.
+        return decode_gsm7(unpack_septets(data, length * 4 // 7))
     address = decode_digits(data, length)
     if (toa & 0xF0) == 0x90 and address:
         address = "+" + address
@@ -236,6 +236,13 @@ def decode_pdu(pdu_text: str) -> dict[str, object]:
         packet = bytes.fromhex(cleaned)
     except ValueError as exc:
         raise ModemError(f"Invalid SMS PDU: {exc}") from exc
+    try:
+        return decode_packet(packet)
+    except IndexError:
+        raise ModemError("Truncated SMS PDU") from None
+
+
+def decode_packet(packet: bytes) -> dict[str, object]:
     if len(packet) < 2:
         raise ModemError("SMS PDU is too short")
 
@@ -254,10 +261,7 @@ def decode_pdu(pdu_text: str) -> dict[str, object]:
         position += 1
         toa = packet[position]
         position += 1
-        if (toa & 0x70) == 0x50:
-            address_bytes = (address_length * 7 + 7) // 8
-        else:
-            address_bytes = (address_length + 1) // 2
+        address_bytes = (address_length + 1) // 2
         sender = decode_address(packet[position : position + address_bytes], address_length, toa)
         position += address_bytes
         if position + 10 > len(packet):
@@ -1102,7 +1106,8 @@ def command_delete(args: argparse.Namespace) -> int:
     if not args.yes:
         raise ModemError("Refusing to delete without --yes")
     with UfiModem() as modem:
-        modem.configure_sms(args.storage)
+        # Only select the storage: configure_sms() would also redirect new messages to it.
+        modem.select_sms_storage(args.storage)
         modem.command(f"AT+CMGD={args.index}")
     print(f"Deleted SMS {args.storage}:{args.index}.")
     return 0
