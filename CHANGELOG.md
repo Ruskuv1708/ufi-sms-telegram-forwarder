@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The modem gateway gives an audio stream slot only to an authenticated client,
+  so an unpaired LAN device can no longer block call audio.
+- A client that sends its request very slowly is disconnected after 8 seconds.
+- A status request during dialing no longer clears the dialed number.
 - Fixed SMS from alphanumeric senders (banks, operators, services) in the
   Linux USB/AT tool: sender, time, and text were decoded from the wrong offset.
 - One truncated SMS PDU no longer aborts reading of the whole message list.
